@@ -167,7 +167,13 @@ fn serve(shared: Arc<Shared>, conn_id: usize, stream: TcpStream) {
 
 impl FakeBulb {
     pub fn start() -> FakeBulb {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake bulb");
+        FakeBulb::start_on(0)
+    }
+
+    /// Listens on `port` (0 picks a free one), e.g. one a worker is already
+    /// trying to connect to.
+    pub fn start_on(port: u16) -> FakeBulb {
+        let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind fake bulb");
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let props = [

@@ -53,10 +53,15 @@ impl State {
             .collect()
     }
 
+    /// Marks pending parts older than `expiry_ms` done and returns them.
+    ///
+    /// A `ts_ms` after `now_ms` also expires: the state directory survives
+    /// reboots and CLOCK_MONOTONIC restarts, so such a part is from an earlier
+    /// boot and its age is unknown.
     pub fn expire(&mut self, now_ms: u64, expiry_ms: u64) -> Vec<(PartKind, PartValue)> {
         let mut out = Vec::new();
         for (k, p) in self.parts.iter_mut() {
-            if p.seq > p.done_seq && now_ms.saturating_sub(p.ts_ms) >= expiry_ms {
+            if p.seq > p.done_seq && (p.ts_ms > now_ms || now_ms - p.ts_ms >= expiry_ms) {
                 p.done_seq = p.seq;
                 out.push((*k, p.value.clone()));
             }
@@ -137,10 +142,20 @@ impl Drop for Locked {
 impl Locked {
     /// Missing, empty or corrupt files read as the empty state.
     pub fn read(&self) -> State {
-        fs::read(&self.state_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        self.read_checked().0
+    }
+
+    /// As `read`, plus whether the file existed but could not be used
+    /// (unreadable, empty or not valid JSON). A missing file is not corrupt.
+    pub fn read_checked(&self) -> (State, bool) {
+        match fs::read(&self.state_path) {
+            Ok(b) => match serde_json::from_slice(&b) {
+                Ok(s) => (s, false),
+                Err(_) => (State::default(), true),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (State::default(), false),
+            Err(_) => (State::default(), true),
+        }
     }
 
     pub fn write(&self, s: &State) -> io::Result<()> {
@@ -148,8 +163,9 @@ impl Locked {
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
         let mut f = File::create(&tmp)?;
+        // No fsync: the state is disposable and rename keeps it atomic for
+        // concurrent readers; after a power loss it may read as corrupt (empty).
         f.write_all(&serde_json::to_vec(s).map_err(io::Error::other)?)?;
-        f.sync_all()?;
         fs::rename(&tmp, &self.state_path)
     }
 }
@@ -229,6 +245,25 @@ mod tests {
     }
 
     #[test]
+    fn expire_drops_future_timestamp() {
+        // After a reboot CLOCK_MONOTONIC restarts, so a surviving part looks
+        // like it comes from the future; it must expire, not live forever.
+        let mut s = State::default();
+        s.merge(&[PartValue::Main(Main::On)], 10_000_000 + 5);
+        let exp = s.expire(5, 60_000);
+        assert_eq!(exp, vec![(PartKind::Main, PartValue::Main(Main::On))]);
+        assert!(s.pending().is_empty());
+    }
+
+    #[test]
+    fn expire_keeps_same_ms_part() {
+        let mut s = State::default();
+        s.merge(&[PartValue::Main(Main::On)], 7);
+        assert!(s.expire(7, 60_000).is_empty());
+        assert_eq!(s.pending(), vec![PartKind::Main]);
+    }
+
+    #[test]
     fn corrupt_file_reads_empty() {
         let d = tempfile::tempdir().unwrap();
         let st = store(d.path());
@@ -237,6 +272,23 @@ mod tests {
         assert_eq!(l.read(), State::default());
         std::fs::write(d.path().join("bulb.state"), "").unwrap();
         assert_eq!(l.read(), State::default());
+    }
+
+    #[test]
+    fn read_checked_flags_corruption() {
+        let d = tempfile::tempdir().unwrap();
+        let st = store(d.path());
+        let l = st.lock().unwrap();
+        assert_eq!(l.read_checked(), (State::default(), false), "missing is not corrupt");
+        let mut s = State::default();
+        s.merge(&[PartValue::Main(Main::On)], 1);
+        l.write(&s).unwrap();
+        assert_eq!(l.read_checked(), (s, false));
+        std::fs::write(d.path().join("bulb.state"), "{garbage").unwrap();
+        assert_eq!(l.read_checked(), (State::default(), true));
+        // Writes are whole-file renames, so an empty file is damage too.
+        std::fs::write(d.path().join("bulb.state"), "").unwrap();
+        assert_eq!(l.read_checked(), (State::default(), true));
     }
 
     #[test]

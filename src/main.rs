@@ -29,7 +29,10 @@ fn main() {
 
 fn client(store: &Store, args: &cli::Args) -> std::io::Result<()> {
     let locked = store.lock()?;
-    let mut state = locked.read();
+    let (mut state, corrupt) = locked.read_checked();
+    if corrupt {
+        Log::open(&args.log).warn(&args.host, "state file corrupt, starting from empty state");
+    }
     state.merge(&args.parts, mono_ms());
     locked.write(&state)?;
 

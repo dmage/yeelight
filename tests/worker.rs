@@ -218,6 +218,30 @@ fn unreachable_expires() {
 }
 
 #[test]
+fn future_timestamp_expires() {
+    // A state file that survived a reboot: CLOCK_MONOTONIC restarted, so the
+    // pending part's ts_ms lies far in the future.
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let e = env(100, 500);
+    let lock = {
+        let l = e.store.lock().unwrap();
+        let mut s = l.read();
+        s.merge(&[PartValue::Main(Main::On)], mono_ms() + 10_000_000);
+        l.write(&s).unwrap();
+        e.store.try_worker_lock().unwrap().unwrap()
+    };
+    let t0 = Instant::now();
+    join(spawn(&e, lock, port), JOIN);
+    assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
+    assert!(pending(&e.store).is_empty());
+    let text = log_text(&e);
+    assert!(text.contains(" WARN ") && text.contains("expired"), "{text}");
+}
+
+#[test]
 fn closing_bulb_gets_backoff() {
     // Accepts and immediately closes every connection.
     // Blocking accept, so the close usually lands before the worker's first
@@ -283,6 +307,60 @@ fn dependency_drop_confirms() {
     assert!(pending(&e.store).is_empty());
     let text = log_text(&e);
     assert!(text.lines().any(|l| l.contains(" INFO ") && l.contains("ct")), "{text}");
+}
+
+#[test]
+fn in_flight_job_rechecks_dependencies() {
+    // The bulb is not listening yet, so the worker sits in connect with the
+    // ct job already picked; main=off lands meanwhile and must drop it.
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let e = env(100, 10_000);
+    let lock = client(&e.store, &[PartValue::Ct(3000)]).unwrap();
+    let h = spawn(&e, lock, port);
+    thread::sleep(Duration::from_millis(150));
+    assert!(client(&e.store, &[PartValue::Main(Main::Off)]).is_none(), "worker gone");
+    let fake = FakeBulb::start_on(port);
+    join(h, JOIN);
+    assert_eq!(count(&fake, "set_ct_abx"), 0, "{:?}", fake.log());
+    assert_eq!(fake.log(), vec![entry("set_power", json!(["off", "smooth", 500]))]);
+    assert!(pending(&e.store).is_empty());
+}
+
+#[test]
+fn store_error_exit_names_pending() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = FakeBulb::start();
+    fake.set_delay(Duration::from_millis(200));
+    let e = env(100, 10_000);
+    let lock = client(&e.store, &[PartValue::Main(Main::On)]).unwrap();
+    let h = spawn(&e, lock, fake.port());
+    assert!(wait_until(JOIN, || count(&fake, "set_power") >= 1));
+    // The lock files exist, so locking still works, but the confirming write
+    // cannot create its temp file: a state store error.
+    let dir = e.store.dir.clone();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = dir.join("probe");
+    let writable = std::fs::File::create(&probe).is_ok();
+    join(h, JOIN);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if writable {
+        eprintln!("skipped: read-only dir still writable (root?)");
+        return;
+    }
+    let text = log_text(&e);
+    assert!(
+        text.lines().any(|l| l.contains(" WARN ") && l.contains("state store error")),
+        "{text}"
+    );
+    assert!(
+        text.lines().any(|l| l.contains(" WARN ") && l.contains("pending: main=on")),
+        "{text}"
+    );
+    assert_eq!(pending(&e.store), vec![PartKind::Main]);
+    assert!(e.store.try_worker_lock().unwrap().is_some());
 }
 
 #[test]

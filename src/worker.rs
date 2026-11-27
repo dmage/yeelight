@@ -96,9 +96,14 @@ impl Worker<'_> {
     /// done, and pick the first pending part in part order.
     fn snapshot(&mut self) -> io::Result<Option<Job>> {
         let l = self.store.lock()?;
-        let mut s = l.read();
+        let (mut s, corrupt) = l.read_checked();
         let mut dirty = false;
         let mut notes: Vec<(bool, String)> = Vec::new();
+        if corrupt {
+            // Only here, not in the polling reads, so it is logged once per pass.
+            notes.push((true, "state file corrupt, starting from empty state".into()));
+            dirty = true;
+        }
 
         let expired = s.expire(mono_ms(), self.expiry_ms());
         for (_, v) in &expired {
@@ -147,8 +152,12 @@ impl Worker<'_> {
 
     /// Step 1. Connect, retrying until the oldest pending part expires.
     fn connect(&mut self, job: &Job) -> bool {
-        // +1 ms so the following snapshot sees the part as expired.
-        let left = (job.oldest_ts_ms + self.expiry_ms() + 1).saturating_sub(mono_ms());
+        // +1 ms so the following snapshot sees the part as expired. The
+        // snapshot already expired future timestamps; the cap keeps the
+        // deadline within one expiry period regardless.
+        let left = (job.oldest_ts_ms + self.expiry_ms() + 1)
+            .saturating_sub(mono_ms())
+            .min(self.expiry_ms() + 1);
         let give_up_at = Instant::now() + Duration::from_millis(left);
         match connect(self.host(), self.port, self.t.connect_attempt, give_up_at) {
             Ok(c) => {
@@ -169,10 +178,15 @@ impl Worker<'_> {
     /// Steps 3 and 4. `Ok(())` also covers "superseded or failed, go to 2".
     fn apply(&mut self, job: &Job) -> io::Result<()> {
         for cmd in &job.cmds {
-            // Re-snapshot before every command; abandon the part if superseded.
+            // Re-snapshot before every command; abandon the part if superseded,
+            // or if another part changed what it needs (e.g. main became off
+            // under a ct job): step 2 then drops or re-plans it.
             let s = self.read()?;
             if s.parts.get(&job.kind).map(|p| p.seq) != Some(job.seq) {
                 self.info(&format!("{} superseded", describe(&job.value)));
+                return Ok(());
+            }
+            if commands(job.kind, &s).as_ref() != Some(&job.cmds) {
                 return Ok(());
             }
             let Some(conn) = self.conn.as_mut() else {
@@ -336,9 +350,23 @@ pub fn run(store: &Store, lock: WorkerLock, port: u16, t: &Timings, log: &mut Lo
     if let Err(e) = w.run(&mut lock) {
         w.warn(&format!("state store error, worker exiting: {e}"));
     }
-    // As in step 7: the connection closes before worker.lock is released.
-    w.conn = None;
-    if let Some(lock) = lock {
-        lock.release();
+    let Some(lock) = lock else { return }; // step 7 already released it
+    // As in step 7, release worker.lock under state.lock (best effort: if the
+    // state lock cannot be taken either, release anyway), and close the
+    // connection first.
+    let l = store.lock();
+    match &l {
+        Ok(l) => {
+            let s = l.read();
+            let pending: Vec<String> =
+                s.pending().iter().map(|k| describe(&s.parts[k].value)).collect();
+            if !pending.is_empty() {
+                w.warn(&format!("leaving pending: {}", pending.join(" ")));
+            }
+        }
+        Err(e) => w.warn(&format!("cannot lock state, releasing worker lock anyway: {e}")),
     }
+    w.conn = None;
+    lock.release();
+    drop(l);
 }

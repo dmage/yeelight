@@ -218,3 +218,20 @@ fn on_then_urgent_off() {
     let late: Vec<_> = log[written_at..].iter().filter(|c| is_on_cmd(c)).collect();
     assert!(late.is_empty(), "on commands after the off request: {late:?}; all: {log:?}");
 }
+
+#[test]
+fn corrupt_state_warns_and_recovers() {
+    let fake = FakeBulb::start();
+    let e = Env::new(&fake);
+    std::fs::create_dir_all(e.state_dir()).unwrap();
+    std::fs::write(e.state_dir().join(format!("{HOST}.state")), "{garbage").unwrap();
+    let out = e.run(&["--main=normal:10"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    e.wait_quiet();
+    assert_eq!(fake.props()["bright"], json!("10"));
+    let text = e.log_text();
+    assert!(
+        text.lines().any(|l| l.contains(" WARN ") && l.contains("corrupt")),
+        "{text}"
+    );
+}
