@@ -63,10 +63,13 @@ fn stale_reply_after_timeout_is_ignored() {
     let mut c = conn_to(&fake);
     let mut rec = Record::default();
     assert!(matches!(c.send(&power_on(), &mut rec, REPLY), Err(CmdError::Timeout)));
-    fake.set_delay(Duration::ZERO);
+    // Command 2 is also delayed 700ms, so its reply comes well after the stale one (id 1).
     // The stale reply (id 1) arrives while waiting for id 2 and must be skipped.
     let off = Cmd { method: "set_power", params: vec![json!("off"), json!("smooth"), json!(500)] };
     c.send(&off, &mut rec, Duration::from_millis(1500)).unwrap();
+    // A wrongly accepted stale reply would return before the fake applied command 2.
+    assert_eq!(fake.props()["power"], json!("off"));
+    assert_eq!(fake.log().len(), 2);
     assert_eq!(rec.get("power"), Some("off"));
 }
 
@@ -75,6 +78,7 @@ fn push_reaches_record() {
     let fake = FakeBulb::start();
     let mut c = conn_to(&fake);
     let mut rec = Record::default();
+    assert!(fake.wait_connections(1, Duration::from_secs(2)));
     thread::scope(|s| {
         s.spawn(|| {
             thread::sleep(Duration::from_millis(50));
@@ -114,6 +118,7 @@ fn drop_is_eof() {
     let fake = FakeBulb::start();
     let mut c = conn_to(&fake);
     let mut rec = Record::default();
+    assert!(fake.wait_connections(1, Duration::from_secs(2)));
     thread::scope(|s| {
         s.spawn(|| {
             thread::sleep(Duration::from_millis(50));
@@ -129,9 +134,8 @@ fn send_after_drop_is_io_error() {
     let fake = FakeBulb::start();
     let mut c = conn_to(&fake);
     let mut rec = Record::default();
-    thread::sleep(Duration::from_millis(50)); // let the fake register the connection
+    assert!(fake.wait_connections(1, Duration::from_secs(2)));
     fake.drop_all();
-    thread::sleep(Duration::from_millis(50));
     assert!(matches!(c.send(&power_on(), &mut rec, REPLY), Err(CmdError::Io(_))));
 }
 
@@ -140,6 +144,41 @@ fn fake_tracks_peak_connections() {
     let fake = FakeBulb::start();
     let _a = conn_to(&fake);
     let _b = conn_to(&fake);
-    thread::sleep(Duration::from_millis(50));
+    assert!(fake.wait_connections(2, Duration::from_secs(2)));
     assert_eq!(fake.peak_connections(), 2);
+}
+
+#[test]
+fn peak_not_inflated_by_quick_reconnect() {
+    let fake = FakeBulb::start();
+    for _ in 0..20 {
+        let c = conn_to(&fake);
+        drop(c);
+    }
+    let _c = conn_to(&fake);
+    assert!(fake.wait_connections(1, Duration::from_secs(2)));
+    assert_eq!(fake.peak_connections(), 1);
+}
+
+#[test]
+fn split_lines_and_interleaved_push() {
+    use std::io::{BufRead, BufReader, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let h = thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+        s.write_all(b"{\"method\":\"props\",\"params\":{\"bg_p").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        s.write_all(b"ower\":\"on\"}}\r\n{\"id\":1,\"res").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        s.write_all(b"ult\":[\"ok\"]}\r\n").unwrap();
+    });
+    let mut c = connect("127.0.0.1", port, ATTEMPT, Instant::now() + Duration::from_secs(2)).unwrap();
+    let mut rec = Record::default();
+    c.send(&power_on(), &mut rec, REPLY).unwrap();
+    assert_eq!(rec.get("bg_power"), Some("on"));
+    assert_eq!(rec.get("power"), Some("on"));
+    h.join().unwrap();
 }

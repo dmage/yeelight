@@ -6,10 +6,11 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
@@ -53,6 +54,31 @@ fn text(v: &Value) -> Value {
 
 fn send_line(stream: &mut TcpStream, v: &Value) {
     let _ = stream.write_all(format!("{}\r\n", v).as_bytes());
+}
+
+/// True when the peer has closed (or reset) the connection; never blocks or consumes data.
+fn peer_closed(stream: &TcpStream) -> bool {
+    let mut b = [0u8; 1];
+    let n = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            b.as_mut_ptr() as *mut libc::c_void,
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if n == 0 {
+        return true;
+    }
+    if n < 0 {
+        let e = std::io::Error::last_os_error().kind();
+        return e != std::io::ErrorKind::WouldBlock && e != std::io::ErrorKind::Interrupted;
+    }
+    false
+}
+
+fn prune(inner: &mut Inner) {
+    inner.conns.retain(|(_, c)| !peer_closed(c));
 }
 
 fn push_all(inner: &mut Inner, changed: Map<String, Value>) {
@@ -180,6 +206,7 @@ impl FakeBulb {
                         let Ok(writer) = stream.try_clone() else { continue };
                         let id = {
                             let mut g = sh.lock();
+                            prune(&mut g);
                             let id = g.next_conn;
                             g.next_conn += 1;
                             g.conns.push((id, writer));
@@ -232,6 +259,24 @@ impl FakeBulb {
             changed.insert(k.clone(), v);
         }
         push_all(&mut g, changed);
+    }
+
+    /// Waits until exactly `n` connections are open (peers still connected); false on timeout.
+    pub fn wait_connections(&self, n: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            {
+                let mut g = self.shared.lock();
+                prune(&mut g);
+                if g.conns.len() == n {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// Max simultaneously open connections since start.
