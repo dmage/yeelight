@@ -9,6 +9,7 @@ edition = "2021"
 bufstream = "0.1.4"
 clap = "4.5.20"
 env_logger = "0.11.5"
+libc = "0.2"
 log = "0.4.22"
 nix = { version = "0.29", features = ["fs", "process", "signal", "time"] }
 serde = { version = "1.0.214", features = ["derive"] }
@@ -17,7 +18,6 @@ thiserror = "2.0.0"
 
 [dev-dependencies]
 tempfile = "3"
-libc = "0.2"
 
 [profile.release]
 lto = true

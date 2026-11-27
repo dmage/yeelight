@@ -182,3 +182,36 @@ fn split_lines_and_interleaved_push() {
     assert_eq!(rec.get("power"), Some("on"));
     h.join().unwrap();
 }
+
+#[test]
+fn drain_takes_arrived_pushes_without_waiting() {
+    let fake = FakeBulb::start();
+    let mut c = conn_to(&fake);
+    let mut rec = Record::default();
+    assert!(fake.wait_connections(1, Duration::from_secs(2)));
+    let t = Instant::now();
+    c.drain(&mut rec).unwrap();
+    assert!(t.elapsed() < Duration::from_millis(20), "drain waited {:?}", t.elapsed());
+    assert_eq!(rec.get("bg_power"), None);
+
+    fake.external_change(json!({"bg_power": "on"}));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while rec.get("bg_power").is_none() && Instant::now() < deadline {
+        c.drain(&mut rec).unwrap();
+    }
+    assert_eq!(rec.get("bg_power"), Some("on"));
+
+    // The socket is blocking again, so send still waits for its reply.
+    c.send(&power_on(), &mut rec, REPLY).unwrap();
+    assert_eq!(rec.get("power"), Some("on"));
+
+    fake.drop_all();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let err = loop {
+        match c.drain(&mut rec) {
+            Err(e) => break e,
+            Ok(()) => assert!(Instant::now() < deadline, "no EOF"),
+        }
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}

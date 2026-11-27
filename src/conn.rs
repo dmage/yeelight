@@ -161,4 +161,24 @@ impl Conn {
             }
         }
     }
+
+    /// Absorbs pushes that have already arrived, without waiting. EOF is `Err(UnexpectedEof)`.
+    pub fn drain(&mut self, rec: &mut Record) -> io::Result<()> {
+        self.stream.set_nonblocking(true)?;
+        let mut tmp = [0u8; 4096];
+        let res = loop {
+            match self.stream.read(&mut tmp) {
+                Ok(0) => break Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        self.stream.set_nonblocking(false)?;
+        while let Some(line) = self.take_line() {
+            parse_line(&line, rec);
+        }
+        res
+    }
 }
