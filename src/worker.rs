@@ -58,6 +58,10 @@ struct Worker<'a> {
     log: &'a mut Log,
     conn: Option<Conn>,
     rec: Record,
+    /// The connection completed a command or survived a linger slice. Only then
+    /// is an EOF found before a command benign; on a fresh connection it is a
+    /// failure, so a bulb that closes every connection gets backoff, not a loop.
+    proven: bool,
     backoff_idx: usize,
     last_error: Option<String>,
     /// Linger lasts `t.linger` from here; reset by every confirmation.
@@ -149,6 +153,7 @@ impl Worker<'_> {
         match connect(self.host(), self.port, self.t.connect_attempt, give_up_at) {
             Ok(c) => {
                 self.conn = Some(c);
+                self.proven = false;
                 self.rec.clear();
                 true
             }
@@ -174,9 +179,13 @@ impl Worker<'_> {
                 return Ok(()); // not connected: back to step 2, which connects
             };
             // Take in pushes already on the socket so the record is current.
-            // A connection that closed while idle is not a failure: as in linger,
-            // drop it and go back to step 2, which reconnects without backoff.
+            // A proven connection that closed while idle is not a failure: as in
+            // linger, drop it and go back to step 2, which reconnects without backoff.
             if let Err(e) = conn.drain(&mut self.rec) {
+                if !self.proven {
+                    self.failure(&format!("connection closed before any command: {e}"), s.seq)?;
+                    return Ok(());
+                }
                 self.conn = None;
                 self.rec.clear();
                 self.info(&format!("connection closed: {e}"));
@@ -187,6 +196,7 @@ impl Worker<'_> {
             }
             match conn.send(cmd, &mut self.rec, self.t.reply) {
                 Ok(()) => {
+                    self.proven = true;
                     self.backoff_idx = 0;
                     self.last_error = None;
                 }
@@ -256,10 +266,13 @@ impl Worker<'_> {
             let slice = self.t.poll.min(deadline - now);
             match self.conn.as_mut() {
                 Some(c) => {
-                    if let Err(e) = c.pump(&mut self.rec, slice) {
-                        self.conn = None;
-                        self.rec.clear();
-                        self.info(&format!("connection closed: {e}"));
+                    match c.pump(&mut self.rec, slice) {
+                        Ok(()) => self.proven = true,
+                        Err(e) => {
+                            self.conn = None;
+                            self.rec.clear();
+                            self.info(&format!("connection closed: {e}"));
+                        }
                     }
                 }
                 None => thread::sleep(slice),
@@ -312,6 +325,7 @@ pub fn run(store: &Store, lock: WorkerLock, port: u16, t: &Timings, log: &mut Lo
         log,
         conn: None,
         rec: Record::default(),
+        proven: false,
         backoff_idx: 0,
         last_error: None,
         linger_from: Instant::now(),

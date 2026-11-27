@@ -2,6 +2,8 @@ mod common;
 
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -213,6 +215,47 @@ fn unreachable_expires() {
     assert!(pending(&e.store).is_empty());
     assert!(log_text(&e).contains(" WARN "), "{}", log_text(&e));
     assert!(e.store.try_worker_lock().unwrap().is_some());
+}
+
+#[test]
+fn closing_bulb_gets_backoff() {
+    // Accepts and immediately closes every connection.
+    // Blocking accept, so the close usually lands before the worker's first
+    // pre-command drain (the fresh-connection EOF path), else at send.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let acceptor = {
+        let (accepted, stop) = (accepted.clone(), stop.clone());
+        thread::spawn(move || {
+            for c in listener.incoming() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if c.is_ok() {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        })
+    };
+    let e = env(100, 1000);
+    let lock = client(&e.store, &[PartValue::Main(Main::On)]).unwrap();
+    let t0 = Instant::now();
+    let h = spawn(&e, lock, port);
+    thread::sleep(Duration::from_millis(1000));
+    let in_first_second = accepted.load(Ordering::SeqCst);
+    join(h, JOIN);
+    let took = t0.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port)); // wake the acceptor
+    acceptor.join().unwrap();
+    // Backoff 0.5 s then 1 s: about 2 connections before the part expires.
+    assert!(in_first_second <= 5, "{in_first_second} connections in 1 s");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(pending(&e.store).is_empty());
+    let text = log_text(&e);
+    assert!(text.contains(" WARN ") && text.contains("expired"), "{text}");
 }
 
 #[test]
