@@ -174,8 +174,12 @@ impl Worker<'_> {
                 return Ok(()); // not connected: back to step 2, which connects
             };
             // Take in pushes already on the socket so the record is current.
+            // A connection that closed while idle is not a failure: as in linger,
+            // drop it and go back to step 2, which reconnects without backoff.
             if let Err(e) = conn.drain(&mut self.rec) {
-                self.failure(&format!("connection lost before {}: {e}", cmd.method), s.seq)?;
+                self.conn = None;
+                self.rec.clear();
+                self.info(&format!("connection closed: {e}"));
                 return Ok(());
             }
             if satisfied(cmd, &self.rec) {

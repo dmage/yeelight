@@ -140,7 +140,9 @@ fn newest_wins_mid_part() {
 fn backoff_interrupted_by_new_request() {
     let fake = FakeBulb::start();
     fake.fail_next(100);
-    let e = env(100, 1000);
+    // A 3 s backoff, so a worker that sleeps it out misses the 200 ms bound by seconds.
+    let mut e = env(100, 10_000);
+    e.t.backoff = vec![Duration::from_secs(3)];
     let lock = client(&e.store, &[PartValue::Main(Main::On)]).unwrap();
     let h = spawn(&e, lock, fake.port());
     thread::sleep(Duration::from_millis(300));
@@ -174,6 +176,25 @@ fn record_cleared_on_drop() {
     assert!(client(&e.store, &[PartValue::Ambient(Ambient::Off)]).is_none(), "worker gone");
     join(h, JOIN);
     assert_eq!(count(&fake, "bg_set_power"), 2, "{:?}", fake.log());
+    assert!(pending(&e.store).is_empty());
+    // A dropped idle connection is not a failure, wherever the worker notices it.
+    assert!(!log_text(&e).contains(" WARN "), "{}", log_text(&e));
+}
+
+#[test]
+fn stale_seq_not_confirmed() {
+    let fake = FakeBulb::start();
+    fake.set_delay(Duration::from_millis(200));
+    let e = env(100, 1000);
+    let lock = client(&e.store, &[PartValue::Main(Main::On)]).unwrap();
+    let h = spawn(&e, lock, fake.port());
+    assert!(wait_until(JOIN, || count(&fake, "set_power") >= 1));
+    // Main(On) is one command: this lands while its reply is pending, after the last re-snapshot.
+    assert!(client(&e.store, &[PartValue::Main(Main::Off)]).is_none(), "worker gone");
+    join(h, JOIN);
+    let off = entry("set_power", json!(["off", "smooth", 500]));
+    assert!(fake.log().contains(&off), "{:?}", fake.log());
+    assert_eq!(fake.props()["power"], json!("off"));
     assert!(pending(&e.store).is_empty());
 }
 
