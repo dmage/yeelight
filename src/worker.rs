@@ -300,11 +300,13 @@ impl Worker<'_> {
                         drop(l);
                         continue;
                     }
+                    // Close the bulb connection first, so a successor worker
+                    // never overlaps connections with this one.
+                    self.conn = None;
                     if let Some(lock) = lock.take() {
                         lock.release();
                     }
                     drop(l);
-                    self.conn = None;
                     return Ok(());
                 }
             }
@@ -334,6 +336,8 @@ pub fn run(store: &Store, lock: WorkerLock, port: u16, t: &Timings, log: &mut Lo
     if let Err(e) = w.run(&mut lock) {
         w.warn(&format!("state store error, worker exiting: {e}"));
     }
+    // As in step 7: the connection closes before worker.lock is released.
+    w.conn = None;
     if let Some(lock) = lock {
         lock.release();
     }

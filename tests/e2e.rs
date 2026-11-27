@@ -181,7 +181,7 @@ fn burst_of_clients_one_worker() {
     };
     assert_eq!(fake.props()["bright"], json!(b.to_string()));
     assert_eq!(fake.props()["power"], json!("on"));
-    assert!(fake.peak_connections() <= 1, "peak {}", fake.peak_connections());
+    assert_eq!(fake.peak_connections(), 1);
 }
 
 fn is_on_cmd((method, params): &(String, Vec<Value>)) -> bool {

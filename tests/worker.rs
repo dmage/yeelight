@@ -316,8 +316,36 @@ fn exit_protocol_no_lost_request() {
     for h in workers {
         join(h, JOIN);
     }
+    // A worker closes its connection before handing worker.lock on, so the
+    // handoffs above never overlapped two connections.
+    assert_eq!(fake.peak_connections(), 1);
     assert_eq!(last, 1);
     assert_eq!(fake.props()["bright"], json!(last.to_string()));
     assert!(pending(&e.store).is_empty());
     assert!(e.store.try_worker_lock().unwrap().is_some());
+}
+
+#[test]
+fn connection_closed_before_worker_lock_handoff() {
+    let fake = FakeBulb::start();
+    let e = env(5, 10_000);
+    for n in 1..=30u8 {
+        let lock = client(&e.store, &[PartValue::Main(Main::Normal(n))]).expect("worker lock");
+        let h = spawn(&e, lock, fake.port());
+        assert!(wait_until(JOIN, || count(&fake, "set_bright") >= n as usize));
+        // Play the successor: take worker.lock the moment it is handed on. By
+        // then the previous worker's connection must already be closed.
+        let deadline = Instant::now() + JOIN;
+        let free = loop {
+            if let Some(l) = e.store.try_worker_lock().unwrap() {
+                break l;
+            }
+            assert!(Instant::now() < deadline, "worker kept the lock");
+            std::hint::spin_loop();
+        };
+        let open = !fake.wait_connections(0, Duration::ZERO);
+        free.release();
+        join(h, JOIN);
+        assert!(!open, "handoff {n}: worker.lock free while the connection was open");
+    }
 }

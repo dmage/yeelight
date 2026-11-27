@@ -49,7 +49,9 @@ impl Log {
 /// Current local time as RFC 3339 with milliseconds, e.g. `2026-11-27T21:04:05.123+03:00`.
 pub fn now_rfc3339() -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = now.as_secs() as libc::time_t;
+    // `as _` takes time_t from the localtime_r signature without naming the
+    // `libc::time_t` alias, which is deprecated on musl.
+    let secs = now.as_secs() as _;
     // SAFETY: localtime_r/gmtime_r only write into the provided tm.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let local = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
