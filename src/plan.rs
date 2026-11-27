@@ -85,6 +85,15 @@ fn val_str(v: &Value) -> String {
     }
 }
 
+/// Maps a set_power mode argument to the active_mode it implies (5 -> "1", 1 -> "0").
+fn mode_to_active(mode: &Value) -> Option<&'static str> {
+    match mode.as_u64() {
+        Some(5) => Some("1"),
+        Some(1) => Some("0"),
+        _ => None,
+    }
+}
+
 impl Record {
     pub fn clear(&mut self) {
         self.props.clear();
@@ -110,18 +119,16 @@ impl Record {
             "set_power" => {
                 self.set("power", &p[0]);
                 if p.len() == 4 {
-                    match p[3].as_u64() {
-                        Some(5) => self.set("active_mode", &json!("1")),
-                        Some(1) => self.set("active_mode", &json!("0")),
-                        _ => {}
+                    if let Some(m) = mode_to_active(&p[3]) {
+                        self.set("active_mode", &json!(m));
                     }
                 }
             }
             "set_bright" => {
-                let prop = if self.get("active_mode") == Some("1") {
-                    "nl_br"
-                } else {
-                    "bright"
+                let prop = match self.get("active_mode") {
+                    Some("1") => "nl_br",
+                    Some("0") => "bright",
+                    _ => return,
                 };
                 self.set(prop, &p[0]);
             }
@@ -147,11 +154,7 @@ pub fn satisfied(c: &Cmd, rec: &Record) -> bool {
                 return false;
             }
             if p.len() == 4 {
-                match p[3].as_u64() {
-                    Some(5) => rec.get("active_mode") == Some("1"),
-                    Some(1) => rec.get("active_mode") == Some("0"),
-                    _ => false,
-                }
+                mode_to_active(&p[3]).is_some_and(|m| rec.get("active_mode") == Some(m))
             } else {
                 true
             }
@@ -180,7 +183,7 @@ mod tests {
         s
     }
 
-    fn c(method: &'static str, params: Value) -> Cmd {
+    fn mk(method: &'static str, params: Value) -> Cmd {
         Cmd { method, params: params.as_array().unwrap().clone() }
     }
 
@@ -193,8 +196,8 @@ mod tests {
         assert_eq!(
             cmds(PartValue::Main(Main::Moonlight(50))),
             vec![
-                c("set_power", json!(["on", "smooth", 500, 5])),
-                c("set_bright", json!([50, "smooth", 500]))
+                mk("set_power", json!(["on", "smooth", 500, 5])),
+                mk("set_bright", json!([50, "smooth", 500]))
             ]
         );
     }
@@ -204,8 +207,8 @@ mod tests {
         assert_eq!(
             cmds(PartValue::Main(Main::Normal(20))),
             vec![
-                c("set_power", json!(["on", "smooth", 500, 1])),
-                c("set_bright", json!([20, "smooth", 500]))
+                mk("set_power", json!(["on", "smooth", 500, 1])),
+                mk("set_bright", json!([20, "smooth", 500]))
             ]
         );
     }
@@ -214,7 +217,7 @@ mod tests {
     fn main_on_cmds() {
         assert_eq!(
             cmds(PartValue::Main(Main::On)),
-            vec![c("set_power", json!(["on", "smooth", 500]))]
+            vec![mk("set_power", json!(["on", "smooth", 500]))]
         );
     }
 
@@ -222,7 +225,7 @@ mod tests {
     fn main_off_cmds() {
         assert_eq!(
             cmds(PartValue::Main(Main::Off)),
-            vec![c("set_power", json!(["off", "smooth", 500]))]
+            vec![mk("set_power", json!(["off", "smooth", 500]))]
         );
     }
 
@@ -231,8 +234,8 @@ mod tests {
         assert_eq!(
             cmds(PartValue::Ambient(Ambient::Bright(30))),
             vec![
-                c("bg_set_power", json!(["on", "smooth", 500])),
-                c("bg_set_bright", json!([30, "smooth", 500]))
+                mk("bg_set_power", json!(["on", "smooth", 500])),
+                mk("bg_set_bright", json!([30, "smooth", 500]))
             ]
         );
     }
@@ -241,7 +244,7 @@ mod tests {
     fn hs_cmds() {
         assert_eq!(
             cmds(PartValue::AmbientHs(Hs { hue: 20, sat: 75 })),
-            vec![c("bg_set_hsv", json!([20, 75, "smooth", 500]))]
+            vec![mk("bg_set_hsv", json!([20, 75, "smooth", 500]))]
         );
     }
 
@@ -251,7 +254,7 @@ mod tests {
         for m in [Main::Moonlight(50), Main::Off] {
             assert_eq!(commands(PartKind::Ct, &st(&[PartValue::Main(m), ct.clone()])), None);
         }
-        let want = Some(vec![c("set_ct_abx", json!([2700, "smooth", 500]))]);
+        let want = Some(vec![mk("set_ct_abx", json!([2700, "smooth", 500]))]);
         for m in [Main::Normal(10), Main::On] {
             assert_eq!(commands(PartKind::Ct, &st(&[PartValue::Main(m), ct.clone()])), want);
         }
@@ -307,7 +310,7 @@ mod tests {
         for c in &cs {
             assert!(satisfied(c, &r), "{c:?}");
         }
-        assert!(!satisfied(&self::c("set_bright", json!([40, "smooth", 500])), &r));
+        assert!(!satisfied(&mk("set_bright", json!([40, "smooth", 500])), &r));
         assert_eq!(r.get("nl_br"), Some("50"));
         assert_eq!(r.get("active_mode"), Some("1"));
     }
@@ -318,8 +321,14 @@ mod tests {
         for c in all_cmds() {
             r.apply_ok(&c);
         }
-        for p in ["ct", "bg_power", "bg_bright", "bg_hue", "bg_sat"] {
-            assert!(r.get(p).is_some(), "{p}");
+        for (p, v) in [
+            ("ct", "2700"),
+            ("bg_power", "on"),
+            ("bg_bright", "30"),
+            ("bg_hue", "20"),
+            ("bg_sat", "75"),
+        ] {
+            assert_eq!(r.get(p), Some(v), "{p}");
         }
         r.clear();
         assert_eq!(r.get("ct"), None);
@@ -333,7 +342,7 @@ mod tests {
         }
         let m: Map<String, Value> = serde_json::from_value(json!({"nl_br": "30"})).unwrap();
         r.apply_push(&m);
-        assert!(!satisfied(&c("set_bright", json!([50, "smooth", 500])), &r));
+        assert!(!satisfied(&mk("set_bright", json!([50, "smooth", 500])), &r));
     }
 
     #[test]
@@ -342,8 +351,54 @@ mod tests {
         let m: Map<String, Value> =
             serde_json::from_value(json!({"power": "on", "active_mode": "1"})).unwrap();
         r.apply_push(&m);
-        assert!(satisfied(&c("set_power", json!(["on", "smooth", 500])), &r));
-        assert!(satisfied(&c("set_power", json!(["on", "smooth", 500, 5])), &r));
-        assert!(!satisfied(&c("set_power", json!(["on", "smooth", 500, 1])), &r));
+        assert!(satisfied(&mk("set_power", json!(["on", "smooth", 500])), &r));
+        assert!(satisfied(&mk("set_power", json!(["on", "smooth", 500, 5])), &r));
+        assert!(!satisfied(&mk("set_power", json!(["on", "smooth", 500, 1])), &r));
+    }
+
+    fn rec(v: Value) -> Record {
+        let mut r = Record::default();
+        r.apply_push(&serde_json::from_value(v).unwrap());
+        r
+    }
+
+    #[test]
+    fn ct_satisfied_conditions() {
+        let ct = mk("set_ct_abx", json!([2700, "smooth", 500]));
+        assert!(satisfied(&ct, &rec(json!({"active_mode": "0", "ct": "2700"}))));
+        assert!(!satisfied(&ct, &rec(json!({"active_mode": "1", "ct": "2700"}))));
+        assert!(!satisfied(&ct, &rec(json!({"active_mode": "0", "ct": "3000"}))));
+    }
+
+    #[test]
+    fn bright_unknown_mode() {
+        let b = mk("set_bright", json!([50, "smooth", 500]));
+        let mut r = rec(json!({"bright": "50", "nl_br": "50"}));
+        assert!(!satisfied(&b, &r));
+        r.apply_ok(&b);
+        assert_eq!(r.get("bright"), Some("50"));
+        let mut empty = Record::default();
+        empty.apply_ok(&b);
+        assert_eq!(empty.get("bright"), None);
+        assert_eq!(empty.get("nl_br"), None);
+    }
+
+    #[test]
+    fn daylight_path() {
+        let mut r = Record::default();
+        let cs = cmds(PartValue::Main(Main::Normal(10)));
+        for c in &cs {
+            r.apply_ok(c);
+        }
+        assert!(cs.iter().all(|c| satisfied(c, &r)));
+        assert_eq!(r.get("bright"), Some("10"));
+        assert_eq!(r.get("active_mode"), Some("0"));
+    }
+
+    #[test]
+    fn power_off_satisfied() {
+        let off = mk("set_power", json!(["off", "smooth", 500]));
+        assert!(satisfied(&off, &rec(json!({"power": "off"}))));
+        assert!(!satisfied(&off, &rec(json!({"power": "on"}))));
     }
 }
