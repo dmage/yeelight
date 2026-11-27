@@ -144,6 +144,7 @@ fn command() -> clap::Command {
 
     let hidden = |name: &'static str| Arg::new(name).long(name).hide(true);
     Command::new("yeelight")
+        .version(env!("CARGO_PKG_VERSION"))
         .about("Set the desired state of a Yeelight bulb")
         .arg(Arg::new("host").required(true).help("Bulb address"))
         .arg(
@@ -161,10 +162,27 @@ fn command() -> clap::Command {
         .arg(hidden("expiry-ms").value_parser(value_parser!(u64)))
 }
 
-pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, String> {
-    let m = command()
-        .try_get_matches_from(argv)
-        .map_err(|e| e.to_string())?;
+/// Why `parse_args` did not produce `Args`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    /// `--help` or `--version`: print the text to stdout and exit 0.
+    Info(String),
+    /// Bad input: print the message to stderr and exit 2.
+    Invalid(String),
+}
+
+impl From<String> for ParseError {
+    fn from(s: String) -> Self {
+        ParseError::Invalid(s)
+    }
+}
+
+pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, ParseError> {
+    use clap::error::ErrorKind;
+    let m = command().try_get_matches_from(argv).map_err(|e| match e.kind() {
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => ParseError::Info(e.to_string()),
+        _ => ParseError::Invalid(e.to_string()),
+    })?;
     let get = |name: &str| m.get_one::<String>(name).map(String::as_str);
 
     // Pushed in PartKind order, which is the apply order.
@@ -182,9 +200,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, Strin
         parts.push(PartValue::AmbientHs(parse_hs(v)?));
     }
     if parts.is_empty() {
-        return Err(
+        return Err(ParseError::Invalid(
             "at least one of --main, --ct, --ambient, --ambient-hs is required".to_string(),
-        );
+        ));
     }
 
     let mut timings = Timings::default();
@@ -215,7 +233,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, Strin
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<Args, String> {
+    fn parse(args: &[&str]) -> Result<Args, ParseError> {
         parse_args(args.iter().map(|s| s.to_string()))
     }
 
@@ -286,6 +304,15 @@ mod tests {
     #[test]
     fn requires_a_part() {
         assert!(parse(&["y", "10.0.0.1"]).is_err());
+    }
+
+    #[test]
+    fn help_and_version_are_info() {
+        for flag in ["--help", "--version"] {
+            assert!(matches!(parse(&["y", flag]), Err(ParseError::Info(_))), "{flag}");
+        }
+        assert!(matches!(parse(&["y", "10.0.0.1"]), Err(ParseError::Invalid(_))));
+        assert!(matches!(parse(&["y", "--bogus"]), Err(ParseError::Invalid(_))));
     }
 
     #[test]

@@ -119,10 +119,19 @@ impl Store {
     }
 }
 
-/// Holds the state lock; released when dropped (the fd closes).
+/// Holds the state lock; `Drop` unlocks explicitly, then closes.
+///
+/// The explicit unlock matters when a forked child inherited a duplicate of the
+/// fd: closing alone would leave the lock held until the child closes its copy.
 pub struct Locked {
     _file: File,
     state_path: PathBuf,
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = lock_fd(&self._file, FlockArg::Unlock);
+    }
 }
 
 impl Locked {
@@ -238,6 +247,42 @@ mod tests {
         assert!(st.try_worker_lock().unwrap().is_none());
         first.release();
         assert!(st.try_worker_lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn merge_keeps_done_seq() {
+        let mut s = State::default();
+        s.merge(&[PartValue::Main(Main::On)], 1);
+        assert!(s.confirm(PartKind::Main, 1));
+        s.merge(&[PartValue::Main(Main::Off)], 2);
+        let p = &s.parts[&PartKind::Main];
+        assert_eq!((p.seq, p.done_seq), (2, 1));
+        assert_eq!(s.pending(), vec![PartKind::Main]);
+    }
+
+    #[test]
+    fn worker_lock_drop_does_not_unlock_shared_description() {
+        let d = tempfile::tempdir().unwrap();
+        let st = store(d.path());
+        let lock = st.try_worker_lock().unwrap().unwrap();
+        let dup = lock.file.try_clone().unwrap();
+        drop(lock);
+        assert!(st.try_worker_lock().unwrap().is_none());
+        drop(dup);
+        assert!(st.try_worker_lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn locked_drop_unlocks_despite_inherited_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let st = store(d.path());
+        let l = st.lock().unwrap();
+        // What a forked child holds until it closes its stray fds.
+        let dup = l._file.try_clone().unwrap();
+        drop(l);
+        let other = st.open_lock("state.lock").unwrap();
+        lock_fd(&other, FlockArg::LockExclusiveNonblock).expect("state.lock still held");
+        drop(dup);
     }
 
     #[test]
